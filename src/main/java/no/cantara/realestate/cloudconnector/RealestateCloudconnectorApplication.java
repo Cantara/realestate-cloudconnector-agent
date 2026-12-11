@@ -2,7 +2,6 @@ package no.cantara.realestate.cloudconnector;
 
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.MetricRegistry;
-import com.codahale.metrics.health.HealthCheck;
 import no.cantara.config.ApplicationProperties;
 import no.cantara.realestate.azure.AzureObservationDistributionClient;
 import no.cantara.realestate.cloudconnector.audit.AuditResource;
@@ -48,6 +47,7 @@ import org.thymeleaf.TemplateEngine;
 import org.thymeleaf.templatemode.TemplateMode;
 import org.thymeleaf.templateresolver.ClassLoaderTemplateResolver;
 
+import java.time.Duration;
 import java.util.*;
 
 import static org.slf4j.LoggerFactory.getLogger;
@@ -643,8 +643,11 @@ public class RealestateCloudconnectorApplication extends AbstractStingrayApplica
         get(StingrayHealthService.class).registerHealthProbe("ObservationDistributor-threadAlive", observationDistributor::isLoopAlive);
         get(StingrayHealthService.class).registerHealthProbe("ObservationDistributor-handoffFaulted", observationDistributor::isHandoffFaulted);
         get(StingrayHealthService.class).registerHealthProbe("ObservationsRepository-ObservedValues-distributed", observationDistributor::getObservedValueDistributedCount);
+        Duration healthGracePeriod = Duration.ofSeconds(config.asInt("observationDistributor.health.graceSeconds",
+                (int) ObservationDistributorHealthCheck.DEFAULT_GRACE_PERIOD.toSeconds()));
         get(StingrayHealthService.class).registerHealthCheck("ObservationDistributor-isHealthy",
-                new ObservationDistributorHealthCheck(observationDistributor, notificationService));
+                new ObservationDistributorHealthCheck(observationDistributor, notificationService,
+                        healthNotificationName(), healthGracePeriod));
         observationDistributorThread = new Thread(observationDistributor);
         observationDistributorThread.start();
         log.trace("Started ObservationDistributor thread");
@@ -663,24 +666,24 @@ public class RealestateCloudconnectorApplication extends AbstractStingrayApplica
          */
     }
 
+    /**
+     * Name the ObservationDistributor health check uses in Slack notifications. Metasys and Desigo
+     * connectors both extend this class and may share a channel, so set
+     * {@code notification.serviceName} per installation (or override this method) to tell them apart.
+     */
+    protected String healthNotificationName() {
+        return config.get("notification.serviceName", ObservationDistributorHealthCheck.SERVICE_NAME);
+    }
+
     protected void addDistributionServiceHealth(DistributionService service) {
         get(StingrayHealthService.class).registerHealthProbe(service.getName() + "-isHealthy", service::isHealthy);
         get(StingrayHealthService.class).registerHealthProbe(service.getName() + "-numberofObservationsDistributed", service::getNumberOfMessagesPublished);
         get(StingrayHealthService.class).registerHealthProbe(service.getName() + "-numberofFailedDistributed", service::getNumberOfMessagesFailed);
         get(StingrayHealthService.class).registerHealthProbe(service.getName() + "-numberofMessagesInQueue", service::getNumberOfMessagesInQueue);
         get(StingrayHealthService.class).registerHealthProbe(service.getName() + "-whenLastMessageDistributed", service::getWhenLastMessageDistributed);
-        /* TODO The error text might not be correct, and isHealthy is duplicated. */
-        get(StingrayHealthService.class).registerHealthCheck(service.getName() + "-isHealthy:", new HealthCheck() {
-            @Override
-            protected Result check() throws Exception {
-                if (service.isHealthy()) {
-                    return Result.healthy();
-                } else {
-                    return Result.unhealthy(service.getName() + " Distribution failed. Reason might be due to connection error, or max daily quota.");
-                }
-            }
-        });
-
+        // No health check here on purpose. ObservationDistributorHealthCheck already includes
+        // service.isHealthy() and applies a grace period. A check here reported DOWN on every
+        // short IoT Hub blip. The -isHealthy probe above still shows the raw value.
     }
 
     protected RecRepository createRecRepository(boolean useSimulatedSensors) {
